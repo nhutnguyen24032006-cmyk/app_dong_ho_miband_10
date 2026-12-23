@@ -65,7 +65,8 @@ struct ProtobufField: Equatable {
 
     func nestedFields() throws -> [ProtobufField] {
         guard let data = dataValue else { return [] }
-        return try ProtobufReader(data: data).readFields()
+        var reader = ProtobufReader(data: data)
+        return try reader.readFields()
     }
 }
 
