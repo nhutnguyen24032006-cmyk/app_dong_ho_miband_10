@@ -6,22 +6,40 @@ on:
   pull_request:
     branches: [ main, master ]
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "macOS runner to use"
+        required: false
+        default: "macos-latest"
+        type: choice
+        options:
+          - macos-latest
+          - macos-26
+          - macos-26-intel
+          - macos-15
+
+concurrency:
+  group: ios-build-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-and-test:
     name: Build, Test & Package IPA
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-latest' }}
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Select Xcode
+      - name: Show active Xcode
         run: |
-          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+          xcode-select -p
           xcodebuild -version
 
       - name: Install XcodeGen
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
         run: brew install xcodegen
 
       - name: Generate Xcode project
@@ -29,40 +47,90 @@ jobs:
 
       - name: Run Unit Tests
         run: |
-          xcodebuild test \
-            -project MiBand10Controller.xcodeproj \
-            -scheme MiBand10Controller \
-            -destination 'platform=iOS Simulator,name=iPhone 16' \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            | xcpretty || xcodebuild test \
+          SIM_UDID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          devices = data.get("devices", {})
+          best = None
+          for runtime in sorted(devices.keys(), reverse=True):
+              if "iOS" not in runtime:
+                  continue
+              for d in devices[runtime]:
+                  name = d.get("name", "")
+                  if d.get("isAvailable") and "iPhone" in name:
+                      best = d["udid"]
+                      print("Selected simulator:", name, runtime, "->", best, file=sys.stderr)
+                      break
+              if best:
+                  break
+          print(best or "")
+          ')
+
+          if [ -n "$SIM_UDID" ]; then
+            xcodebuild test \
               -project MiBand10Controller.xcodeproj \
               -scheme MiBand10Controller \
-              -destination 'platform=iOS Simulator,name=iPhone 16' \
+              -destination "platform=iOS Simulator,id=$SIM_UDID" \
               CODE_SIGNING_ALLOWED=NO \
               CODE_SIGNING_REQUIRED=NO
+          else
+            echo "No available iPhone Simulator found; running build-for-testing instead."
+            xcodebuild build-for-testing \
+              -project MiBand10Controller.xcodeproj \
+              -scheme MiBand10Controller \
+              -destination "generic/platform=iOS Simulator" \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO
+          fi
 
-      - name: Build Unsigned Release App
+      - name: Build Unsigned Release App (Full with HealthKit)
         run: |
           xcodebuild build \
             -project MiBand10Controller.xcodeproj \
             -scheme MiBand10Controller \
             -configuration Release \
             -sdk iphoneos \
-            -derivedDataPath build/DerivedData \
+            -derivedDataPath build/DerivedData-full \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO
 
-      - name: Package Unsigned IPA
+      - name: Package Full Unsigned IPA
         run: |
-          mkdir -p build/Payload
-          cp -R build/DerivedData/Build/Products/Release-iphoneos/MiBand10Controller.app build/Payload/
+          rm -rf build/Payload-full
+          mkdir -p build/Payload-full
+          cp -R build/DerivedData-full/Build/Products/Release-iphoneos/MiBand10Controller.app build/Payload-full/
           cd build
+          mv Payload-full Payload
           zip -r MiBand10Controller-unsigned.ipa Payload
+          rm -rf Payload
 
-      - name: Upload Unsigned IPA Artifact
+      - name: Build Unsigned Release App (Free Sideload without HealthKit entitlement)
+        run: |
+          xcodebuild build \
+            -project MiBand10Controller.xcodeproj \
+            -scheme MiBand10Controller \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build/DerivedData-free \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_ENTITLEMENTS=""
+
+      - name: Package Free Sideload IPA
+        run: |
+          rm -rf build/Payload-free
+          mkdir -p build/Payload-free
+          cp -R build/DerivedData-free/Build/Products/Release-iphoneos/MiBand10Controller.app build/Payload-free/
+          cd build
+          mv Payload-free Payload
+          zip -r MiBand10Controller-free-sideload.ipa Payload
+          rm -rf Payload
+
+      - name: Upload IPA Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: MiBand10Controller-unsigned-ipa
-          path: build/MiBand10Controller-unsigned.ipa
+          name: MiBand10Controller-ipa
+          path: |
+            build/MiBand10Controller-unsigned.ipa
+            build/MiBand10Controller-free-sideload.ipa
           retention-days: 30

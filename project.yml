@@ -24,8 +24,8 @@ targets:
       - path: MiBand10Controller
         excludes:
           - "**/*.md"
-    resources:
-      - path: MiBand10Controller/Resources/Assets.xcassets
+          - "Resources/Info.plist"
+          - "Resources/MiBand10Controller.entitlements"
     info:
       path: MiBand10Controller/Resources/Info.plist
     entitlements:
